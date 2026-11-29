@@ -545,10 +545,8 @@ class LoopDataBlock(DataBlock):
         data: Any,
         separator: str = "\t",
     ) -> "LoopDataBlock":
-        # TODO: check quoting
         if not (hasattr(data, "__iter__") and hasattr(data, "__len__")):
             raise TypeError(f"Type {type(data)} cannot be converted to a data block.")
-        buf = StringIO()
         if isinstance(data, Mapping):
             columns = list(data.keys())
             if all(_utils.is_scalar(v) for v in data.values()):
@@ -568,16 +566,16 @@ class LoopDataBlock(DataBlock):
             # list of rows
             columns = [f"column_{i}" for i in range(len(data[0]))]
             it = data
-        nrows = 0
-        w = csv.writer(buf, delimiter=separator)
-        for row in it:
-            w.writerow([_utils.python_obj_to_str(val) for val in row])
-            nrows += 1
+        # python_obj_to_str already quotes values where needed. Do not use csv.writer
+        # here, as it would quote them again ('"a b"' -> '"""a b"""').
+        lines = [
+            separator.join(_utils.python_obj_to_str(val) for val in row) for row in it
+        ]
         rust_block = _rs.DataBlock.construct_loop_block_from_bytes(
             name=name,
             columns=columns,
-            content=buf.getvalue().encode(),
-            num_rows=nrows,
+            content="".join(line + "\n" for line in lines).encode(),
+            num_rows=len(lines),
         )
         return cls(rust_block)
 
