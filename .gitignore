@@ -1,7 +1,8 @@
 /target
 benchmarks/
 _benchmarks/
-marimo.py
+marimo_test.py
+__marimo__/
 jupyter.ipynb
 Cargo.lock
 .ipynb_checkpoints/
