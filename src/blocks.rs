@@ -213,6 +213,25 @@ impl DataBlock {
         }
     }
 
+    /// Copy the rows `start..end` of the loop data block into a new data block.
+    pub fn loop_copy(&self, start: usize, end: usize) -> PyResult<DataBlock> {
+        match &self.block_type {
+            BlockData::Loop(loop_data) => {
+                let content = loop_data.content.data_sliced(start, end)?.to_vec();
+                let all_offsets = &loop_data.content.offsets;
+                let offsets = all_offsets[start..=end]
+                    .iter()
+                    .map(|offset| offset - all_offsets[start])
+                    .collect();
+                let new_data = LoopData::new(loop_data.columns.clone(), content, offsets);
+                Ok(DataBlock::new(self.name.clone(), BlockData::Loop(new_data)))
+            }
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Not a loop data block",
+            )),
+        }
+    }
+
     pub fn loop_nrows(&self) -> PyResult<usize> {
         match &self.block_type {
             BlockData::Loop(loop_data) => {
@@ -233,11 +252,11 @@ impl DataBlock {
                     ));
                 }
                 // trust there is only one line
-                let first_line = loop_data.content.lines()?.next().unwrap();
-                let values = first_line.split_whitespace().collect::<Vec<&str>>();
+                let first_line = loop_data.content.line(0)?;
+                let values = split_star_values(first_line);
                 // convert to scalars
                 let mut scalars = Vec::new();
-                for (name, value) in loop_data.columns.iter().zip(values.iter()) {
+                for (name, value) in loop_data.columns.iter().zip(values) {
                     scalars.push(Scalar::new(name.clone(), value.to_string()));
                 }
                 Ok(DataBlock::new(self.name.clone(), BlockData::Simple(scalars)))
@@ -257,7 +276,7 @@ impl DataBlock {
                     .collect();
                 let content = scalars
                     .iter()
-                    .map(|s| s.value.clone())
+                    .map(|s| quote_star_value(&s.value))
                     .collect::<Vec<String>>().join(" ");
                 let offsets = vec![0, content.len()];
                 let loop_data = LoopData::new(columns, content.into_bytes(), offsets);
@@ -277,29 +296,43 @@ impl DataBlock {
         }
     }
 
-    pub fn to_html(&self, cell_style: &str, max_lines: usize) -> PyResult<String> {
+    /// Render the data block as an HTML table.
+    ///
+    /// For loop blocks, only the rows in `start..end` are rendered, and at most
+    /// `max_lines` of them are shown. Names and values are HTML-escaped. Styling is
+    /// left to the caller.
+    #[pyo3(signature = (max_lines, start = 0, end = None))]
+    pub fn to_html(&self, max_lines: usize, start: usize, end: Option<usize>) -> PyResult<String> {
         match &self.block_type {
             BlockData::Loop(loop_data) => {
+                let end = end.unwrap_or(usize::MAX).min(loop_data.num_rows());
+                let start = start.min(end);
+                let shown_end = end.min(start.saturating_add(max_lines));
                 let mut html = String::new();
                 html.push_str("<table>\n<tr>");
                 for col in &loop_data.columns {
-                    html.push_str(&format!("<th style=\"{}\">{}</th>", cell_style, col));
+                    html.push_str("<th>");
+                    push_html_escaped(&mut html, col);
+                    html.push_str("</th>");
                 }
                 html.push_str("</tr>\n");
-                for (ith, line) in loop_data.content.lines()?.enumerate() {
+                for row in start..shown_end {
                     html.push_str("<tr>");
-                    for value in line.split_whitespace() {
-                        html.push_str(&format!("<td style=\"{}\">{}</td>", cell_style, value));
+                    for value in split_star_values(loop_data.content.line(row)?) {
+                        html.push_str("<td>");
+                        push_html_escaped(&mut html, value);
+                        html.push_str("</td>");
                     }
                     html.push_str("</tr>\n");
-                    if ith + 1 >= max_lines {
-                        html.push_str(&format!(
-                            "<tr><td colspan=\"{}\" style=\"{}\">... (truncated)</td></tr>\n",
-                            loop_data.columns.len(),
-                            cell_style
-                        ));
-                        break;
-                    }
+                }
+                let remaining = end - shown_end;
+                if remaining > 0 {
+                    html.push_str(&format!(
+                        "<tr><td colspan=\"{}\">... ({} more row{})</td></tr>\n",
+                        loop_data.columns.len().max(1),
+                        remaining,
+                        if remaining == 1 { "" } else { "s" },
+                    ));
                 }
                 html.push_str("</table>");
                 Ok(html)
@@ -308,10 +341,11 @@ impl DataBlock {
                 let mut html = String::new();
                 html.push_str("<table>\n");
                 for scalar in scalars {
-                    html.push_str(&format!(
-                        "<tr><th style=\"{}\">{}</th><td style=\"{}\">{}</td></tr>\n",
-                        cell_style, scalar.name, cell_style, scalar.value
-                    ));
+                    html.push_str("<tr><th>");
+                    push_html_escaped(&mut html, &scalar.name);
+                    html.push_str("</th><td>");
+                    push_html_escaped(&mut html, &scalar.value);
+                    html.push_str("</td></tr>\n");
                 }
                 html.push_str("</table>");
                 Ok(html)
@@ -406,16 +440,14 @@ impl ByteArray {
         ByteArray { data, offsets }
     }
 
-    // Return an iterator over lines as &str
-    pub fn lines(&self) -> io::Result<impl Iterator<Item=&str>> {
-        let num_lines = self.offsets.len() - 1;
-        let lines_iter = (0..num_lines).map(move |i| {
-            let start_offset = self.offsets[i];
-            let end_offset = self.offsets[i + 1];
-            let line_bytes = &self.data[start_offset..end_offset];
-            std::str::from_utf8(line_bytes).map_err(|_| err_internal())
-        });
-        Ok(lines_iter.collect::<Result<Vec<&str>, io::Error>>()?.into_iter())
+    /// Return the `i`-th line as &str without validating the other lines.
+    pub fn line(&self, i: usize) -> io::Result<&str> {
+        if i + 1 >= self.offsets.len() {
+            return Err(err_internal());
+        }
+        let start_offset = self.offsets[i].min(self.data.len());
+        let end_offset = self.offsets[i + 1].min(self.data.len());
+        std::str::from_utf8(&self.data[start_offset..end_offset]).map_err(|_| err_internal())
     }
 
     pub fn data_sliced(&self, start: usize, end: usize) -> io::Result<&[u8]> {
@@ -464,6 +496,79 @@ pub fn replace_multispaces(bytearray: &[u8], sep: u8) -> Vec<u8> {
     // Strip trailing whitespace at end of data
     strip_end_whitespace(&mut new_data);
     new_data
+}
+
+/// Split a row of a loop block into values, following the STAR quoting rule.
+///
+/// A value that starts with a quote (`'` or `"`) ends at the next matching quote
+/// followed by whitespace or the end of the line, so it can contain whitespace and
+/// the other quote character. The surrounding quotes are removed. A quote that is
+/// never closed keeps the rest of the line as is.
+fn split_star_values(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut values = Vec::new();
+    let mut i = 0;
+    loop {
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = bytes[i];
+        if first == SINGLE_QUOTE || first == DOUBLE_QUOTE {
+            let closing = (i + 1..n).find(|&j| {
+                bytes[j] == first && (j + 1 == n || bytes[j + 1].is_ascii_whitespace())
+            });
+            match closing {
+                Some(j) => {
+                    values.push(&line[i + 1..j]);
+                    i = j + 1;
+                }
+                None => {
+                    values.push(line[i..].trim_end());
+                    break;
+                }
+            }
+        } else {
+            let start = i;
+            while i < n && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            values.push(&line[start..i]);
+        }
+    }
+    values
+}
+
+/// Quote a value so that `split_star_values` reads it back as is.
+///
+/// Empty values and values containing whitespace are quoted with `"`, or with `'`
+/// if the value contains `"`.
+fn quote_star_value(value: &str) -> String {
+    if !value.is_empty() && !value.bytes().any(|b| b.is_ascii_whitespace()) {
+        return value.to_string();
+    }
+    if value.contains('"') {
+        format!("'{}'", value)
+    } else {
+        format!("\"{}\"", value)
+    }
+}
+
+/// Append `s` to `out` with HTML special characters escaped.
+fn push_html_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 fn strip_end_whitespace(data: &mut Vec<u8>) {

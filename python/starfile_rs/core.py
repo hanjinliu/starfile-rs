@@ -174,7 +174,8 @@ class StarDict(MutableMapping[str, "DataBlock"]):
 
         DataFrame will be converted to LoopDataBlock, while dict-like objects are
         assumed to be SingleDataBlock. To explicitly set the type of data block, use
-        `with_single_block()` or `with_loop_block()` methods.
+        `with_single_block()` or `with_loop_block()` methods. A DataBlock whose name
+        differs from `key` is stored as a copy renamed to `key`.
         """
         _set_single_or_loop(self, key, value)
 
@@ -322,6 +323,10 @@ class StarDict(MutableMapping[str, "DataBlock"]):
 
 def _set_single_or_loop(star: "StarDict", key: str, value: Any) -> None:
     if isinstance(value, DataBlock):
+        if value.name != key:
+            # store under the given key without renaming the caller's block
+            value = value.clone()
+            value._rust_obj.set_name(key)
         star.with_block(value, inplace=True)
     elif isinstance(value, Mapping):
         star.with_single_block(key, value, inplace=True)

@@ -4,7 +4,7 @@ from io import BytesIO, StringIO
 from abc import ABC, abstractmethod
 from typing import Any, Iterable, Iterator, TYPE_CHECKING, Literal, Mapping
 from starfile_rs import _starfile_rs_rust as _rs
-from starfile_rs import _utils
+from starfile_rs import _repr, _utils
 
 if TYPE_CHECKING:
     import numpy as np
@@ -77,9 +77,10 @@ class DataBlock(ABC):
         if isinstance(self, SingleDataBlock):
             return self
         elif isinstance(self, LoopDataBlock):
-            if self._rust_obj.loop_nrows() != 1 or not allow_conversion:
+            if len(self) != 1 or not allow_conversion:
                 return None
-            return SingleDataBlock(self._rust_obj.as_single())
+            # clone() keeps only the row in the slice, so it is safe for sliced views
+            return SingleDataBlock(self.clone()._rust_obj.as_single())
         else:  # pragma: no cover
             raise RuntimeError("Unreachable code reached in DataBlock.try_single()")
 
@@ -135,9 +136,11 @@ class DataBlock(ABC):
         return self.trust_loop(True).to_numpy(structure_by=structure_by)
 
     def _repr_html_(self) -> str:
-        body = self._rust_obj.to_html(cell_style="padding: 4px;", max_lines=200)
-        title = f"<h4>{self.name}</h4>"
-        return title + body
+        return _repr.html_data_block(self)
+
+    def _html_table(self, max_lines: int) -> str:
+        """Render the data block as an unstyled HTML table."""
+        return self._rust_obj.to_html(max_lines)
 
     @abstractmethod
     def clone(self) -> "Self":
@@ -339,6 +342,10 @@ class LoopDataBlock(DataBlock):
             raise IndexError("Slice indices are out of range.")
         new_block = LoopDataBlock(self._rust_obj, start=start, end=end)
         return new_block
+
+    def _html_table(self, max_lines: int) -> str:
+        """Render the rows of this (possibly sliced) block as an unstyled HTML table."""
+        return self._rust_obj.to_html(max_lines, self._row_start, self._row_end)
 
     def to_pandas(
         self,
@@ -604,14 +611,11 @@ class LoopDataBlock(DataBlock):
         return block
 
     def clone(self) -> "LoopDataBlock":
-        """Create a clone of the LoopDataBlock."""
-        new_block_rs = _rs.DataBlock.construct_loop_block(
-            name=self.name,
-            columns=self.columns,
-            content=self._rust_obj.loop_content(self._row_start, self._row_end),
-            offsets=self._rust_obj.loop_offsets(),
-        )
-        return LoopDataBlock(new_block_rs)
+        """Create a clone of the LoopDataBlock.
+
+        If this block is a sliced view, only the rows in the slice are copied.
+        """
+        return LoopDataBlock(self._rust_obj.loop_copy(self._row_start, self._row_end))
 
     def to_string(
         self,
