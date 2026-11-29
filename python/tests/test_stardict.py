@@ -121,6 +121,8 @@ def test_to_dataframe():
     assert star.nth(0).to_numpy(structure_by="polars").dtype.names == ('item1', 'item2')
     assert star.nth(1).to_numpy(structure_by="pandas").dtype.names == ('col1', 'col2', 'col3')
     assert star.nth(1).to_numpy(structure_by="polars").dtype.names == ('col1', 'col2', 'col3')
+    with pytest.raises(ValueError):
+        star.nth(1).to_numpy(structure_by="numpy")
 
 def test_single_block_construction():
     star = empty_star()
@@ -158,6 +160,26 @@ def test_single_block_construction_from_any():
     assert star["single"].trust_single().to_dict() == {"key1": 42, "key2": "value"}
     star["single"] = np.array([(42, "value")], dtype=[("key1", np.int32), ("key2", "U10")])
     assert star["single"].trust_single().to_dict() == {"key1": 42, "key2": "value"}
+
+def test_single_block_from_any():
+    # used by schema validation of single data models
+    single = SingleDataBlock._from_any("p", pd.DataFrame({"a": [1], "b": ["x"]}))
+    assert single.to_dict() == {"a": 1, "b": "x"}
+    single = SingleDataBlock._from_any("p", pl.DataFrame({"a": [1], "b": ["x"]}))
+    assert single.to_dict() == {"a": 1, "b": "x"}
+    single = SingleDataBlock._from_any("n", np.array([[1, 2]]))
+    assert single.to_dict() == {"column_0": 1, "column_1": 2}
+    with pytest.raises(ValueError):
+        SingleDataBlock._from_any("n", np.array([[1, 2], [3, 4]]))
+
+def test_loop_block_from_rows():
+    star = empty_star()
+    star.with_loop_block("rows", [[1, 2.5], [3, 4.5]])
+    loop = star["rows"].trust_loop()
+    assert loop.columns == ["column_0", "column_1"]
+    assert loop.to_pandas().to_dict("list") == {"column_0": [1, 3], "column_1": [2.5, 4.5]}
+    with pytest.raises(TypeError):
+        star.with_loop_block("scalar", 1)
 
 def test_loop_block_construction():
     star = empty_star()
@@ -348,6 +370,41 @@ def test_as_star_kwargs():
         as_star()
     assert isinstance(as_star(star), type(star))
 
+def test_as_star_duplicate():
+    data = np.array([[1, 2], [3, 4]])
+    with pytest.raises(ValueError):
+        as_star(
+            [
+                LoopDataBlock.from_numpy("name", data, columns=["A", "B"]),
+                LoopDataBlock.from_numpy("name", data, columns=["A", "B"]),
+            ]
+        )
+    with pytest.raises(TypeError):
+        as_star([1, 2, 3])
+
+def test_as_star_sequence_of_blocks():
+    star = read_star_text("data_a\n\n_x 1\n\ndata_b\n\nloop_\n_y\n1\n2\n")
+    blocks = list(star.values())
+    for seq in [blocks, tuple(blocks)]:
+        out = as_star(seq)
+        assert list(out.keys()) == ["a", "b"]
+        assert all(o is b for o, b in zip(out.values(), blocks))
+        assert out.to_string() == star.to_string()
+
+    # non-block items are named by their index
+    mixed = as_star([blocks[0], pd.DataFrame({"z": [3]})])
+    assert list(mixed.keys()) == ["a", "1"]
+    assert [b.name for b in mixed.values()] == ["a", "1"]
+    assert len(as_star([])) == 0
+
+def test_as_star_sequence_name_collision():
+    block = LoopDataBlock.from_numpy("1", np.array([[1, 2]]), columns=["A", "B"])
+    # the block named "1" collides with the index-based name of the DataFrame
+    with pytest.raises(ValueError):
+        as_star([block, pd.DataFrame({"z": [3]})])
+    with pytest.raises(ValueError):
+        as_star([block, block])
+
 def test_clone():
     star = as_star(
         block_1={"a": 1, "b": "text"},
@@ -355,6 +412,45 @@ def test_clone():
     )
     assert star.nth(0).clone().columns == ["a", "b"]
     assert star.nth(1).clone().columns == ["x", "y"]
+
+def test_sliced_block_clone_and_single():
+    block = as_star(pd.DataFrame({"v": list(range(10))})).first().trust_loop()
+    cloned = block.slice(5, 3).clone()
+    assert len(cloned) == 3
+    assert cloned.to_pandas()["v"].tolist() == [5, 6, 7]
+    assert cloned.slice(1, 2).clone().to_pandas()["v"].tolist() == [6, 7]
+    assert block.slice(4, 1).trust_single().to_dict() == {"v": 4}
+    assert block.slice(4, 2).try_single() is None
+
+def test_single_loop_conversion_keeps_quoted_values():
+    star = read_star_text("data_x\n\nloop_\n_a\n_b\n'p q' 1\n")
+    assert star["x"].trust_single().to_dict() == {"a": "p q", "b": 1}
+
+    data = {"comment": "a b", "empty": "", "quoted": 'say "hi"', "n": 1}
+    single = as_star(s=data)["s"].trust_single()
+    loop = single.trust_loop()
+    assert loop.trust_single().to_dict() == data
+    df = loop.to_pandas()
+    assert df["comment"][0] == "a b"
+    assert df["n"][0] == 1
+
+def test_setitem_block_uses_key():
+    star = as_star(a={"k": 1})
+    block = as_star(pd.DataFrame({"x": [1, 2]})).first()
+    assert block.name == ""
+    star["new"] = block
+    assert list(star.keys()) == ["a", "new"]
+    assert star["new"].name == "new"
+    assert block.name == ""  # the caller's block is not renamed
+    assert "data_new\n" in star.to_string()
+
+    same = star["new"]
+    star["new"] = same  # same name: stored as is
+    assert star["new"] is same
+
+    sliced = block.trust_loop().slice(1, 1)
+    star["sliced"] = sliced
+    assert star["sliced"].trust_loop().to_pandas()["x"].tolist() == [2]
 
 @pytest.mark.parametrize(
     "path",
@@ -437,6 +533,9 @@ def test_to_string():
     assert star["single"].to_string(block_title=True).startswith("data_single\n")
     assert star["loop"].to_string(block_title=False).startswith("loop_\n")
     assert star["loop"].to_string(block_title=True).startswith("data_loop\n")
+    assert star["loop"].to_string(column_numbering=False).startswith(
+        "data_loop\n\nloop_\n_col1\n_col2\n"
+    )
 
 def test_isinstance_check():
     assert _is_instance(pd.DataFrame({"a": [1]}), "pandas", "DataFrame")
@@ -485,7 +584,58 @@ def test_very_long_html():
     star = empty_star()
     for i in range(200):
         star.with_single_block(name=f"block_{i}", data={"key": i})
-    _repr.html_block(star, max_blocks=100)  # Should not raise
+    assert "100 more blocks" in _repr.html_block(star, max_blocks=100)
+    assert "more blocks" not in _repr.html_block(star, max_blocks=200)
+
+def test_html_escape():
+    star = as_star(
+        {"<blk>": pd.DataFrame({"a<b": [1.0, None], "c": ["x", "y&z"]})}
+    )
+    for html in [star._repr_html_(), star["<blk>"]._repr_html_()]:
+        assert "&lt;NA&gt;" in html  # missing values are written as <NA>
+        assert "<NA>" not in html
+        assert "a&lt;b" in html
+        assert "y&amp;z" in html
+        assert "<blk>" not in html
+
+def test_html_quoted_values():
+    star = read_star_text(
+        "data_q\n\nloop_\n_rlnA\n_rlnB\n_rlnC\n"
+        "'p q' 1 \"\"\n"
+        "\"r's t\" 2 'unclosed\n"
+    )
+    html = star._repr_html_()
+    assert html.count("<td>") == 6
+    assert "<td>p q</td>" in html
+    assert "<td></td>" in html
+    assert "<td>r&#39;s t</td>" in html
+    assert "<td>&#39;unclosed</td>" in html
+
+def test_html_sliced_block():
+    block = as_star(pd.DataFrame({"idx": [f"row{i}" for i in range(10)]})).first()
+    sliced = block.trust_loop().slice(5, 3)
+    for html in [sliced._repr_html_(), as_star({"s": sliced})._repr_html_()]:
+        for i in range(10):
+            assert (f"<td>row{i}</td>" in html) == (5 <= i < 8)
+
+def test_html_truncation():
+    block = as_star(pd.DataFrame({"x": [1, 2, 3]})).first()
+    assert "more row" not in block._html_table(3)
+    assert "1 more row)" in block._html_table(2)
+    assert "2 more rows" in block._html_table(1)
+    assert "1 more row)" in block.trust_loop().slice(1, 2)._html_table(1)
+
+def test_html_style_is_scoped():
+    import re
+
+    star = as_star(single={"k": 1}, loop=pd.DataFrame({"x": [1]}))
+    for html in [star._repr_html_(), star["single"]._repr_html_()]:
+        styles = re.findall(r"<style>(.*?)</style>", html, re.S)
+        assert styles
+        for css in styles:
+            for selectors in re.findall(r"([^{}]+)\{", css):
+                for selector in selectors.split(","):
+                    assert selector.strip().startswith(".starfile-rs-repr")
 
 def test_slice_large_block():
     star = empty_star()

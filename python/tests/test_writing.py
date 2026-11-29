@@ -1,6 +1,6 @@
 import time
 from pathlib import Path
-from starfile_rs import read_star, empty_star, as_star
+from starfile_rs import read_star, read_star_text, empty_star, as_star
 import pandas as pd
 import polars as pl
 from .constants import loop_simple, postprocess, test_df
@@ -154,12 +154,18 @@ def test_empty_string_loop():
     star = empty_star()
     star["pandas"] = pd.DataFrame({"a": ["", "non-empty"], "b": ["", ""]})
     star["polars"] = pl.DataFrame({"a": ["", "non-empty"], "b": ["", ""]})
+    star.with_loop_block("dict", {"a": ["", "non-empty"], "b": ["", ""]})
+    star.with_loop_block("rows", [["", ""], ["non-empty", ""]])
     s0 = star.to_string(comment=None)
     assert s0.strip() == (
         'data_pandas\n\n'
         'loop_\n_a #1\n_b #2\n""\t""\nnon-empty\t""\n\n\n'
         'data_polars\n\n'
-        'loop_\n_a #1\n_b #2\n""\t""\nnon-empty\t""'
+        'loop_\n_a #1\n_b #2\n""\t""\nnon-empty\t""\n\n\n'
+        'data_dict\n\n'
+        'loop_\n_a #1\n_b #2\n""\t""\nnon-empty\t""\n\n\n'
+        'data_rows\n\n'
+        'loop_\n_column_0 #1\n_column_1 #2\n""\t""\nnon-empty\t""'
     )
 
 def test_pandas_mixed_types():
@@ -194,10 +200,28 @@ def test_string_with_space_loop():
     star = empty_star()
     star["pandas"] = pd.DataFrame({"a": ["string with space", "nospace"], "b": ["with space", "nospace"]})
     star["polars"] = pl.DataFrame({"a": ["string with space", "nospace"], "b": ["with space", "nospace"]})
+    star.with_loop_block(
+        "dict", {"a": ["string with space", "nospace"], "b": ["with space", "nospace"]}
+    )
     s0 = star.to_string(comment=None)
     assert s0.strip() == (
         'data_pandas\n\n'
         'loop_\n_a #1\n_b #2\n"string with space"\t"with space"\nnospace\tnospace\n\n\n'
         'data_polars\n\n'
+        'loop_\n_a #1\n_b #2\n"string with space"\t"with space"\nnospace\tnospace\n\n\n'
+        'data_dict\n\n'
         'loop_\n_a #1\n_b #2\n"string with space"\t"with space"\nnospace\tnospace'
     )
+
+def test_string_with_space_loop_roundtrip():
+    # values built from python objects are read back without extra quotes
+    star = empty_star()
+    star.with_loop_block("dict", {"a": ["a b", "", "c"], "n": [1, 2, 3]})
+    star.with_loop_block("rows", [["a b", 1], ["", 2]])
+    star2 = read_star_text(star.to_string())
+    assert star2["dict"].trust_loop().to_pandas().to_dict("list") == {
+        "a": ["a b", "", "c"], "n": [1, 2, 3]
+    }
+    assert star2["rows"].trust_loop().to_pandas().to_dict("list") == {
+        "column_0": ["a b", ""], "column_1": [1, 2]
+    }
