@@ -121,6 +121,8 @@ def test_to_dataframe():
     assert star.nth(0).to_numpy(structure_by="polars").dtype.names == ('item1', 'item2')
     assert star.nth(1).to_numpy(structure_by="pandas").dtype.names == ('col1', 'col2', 'col3')
     assert star.nth(1).to_numpy(structure_by="polars").dtype.names == ('col1', 'col2', 'col3')
+    with pytest.raises(ValueError):
+        star.nth(1).to_numpy(structure_by="numpy")
 
 def test_single_block_construction():
     star = empty_star()
@@ -158,6 +160,26 @@ def test_single_block_construction_from_any():
     assert star["single"].trust_single().to_dict() == {"key1": 42, "key2": "value"}
     star["single"] = np.array([(42, "value")], dtype=[("key1", np.int32), ("key2", "U10")])
     assert star["single"].trust_single().to_dict() == {"key1": 42, "key2": "value"}
+
+def test_single_block_from_any():
+    # used by schema validation of single data models
+    single = SingleDataBlock._from_any("p", pd.DataFrame({"a": [1], "b": ["x"]}))
+    assert single.to_dict() == {"a": 1, "b": "x"}
+    single = SingleDataBlock._from_any("p", pl.DataFrame({"a": [1], "b": ["x"]}))
+    assert single.to_dict() == {"a": 1, "b": "x"}
+    single = SingleDataBlock._from_any("n", np.array([[1, 2]]))
+    assert single.to_dict() == {"column_0": 1, "column_1": 2}
+    with pytest.raises(ValueError):
+        SingleDataBlock._from_any("n", np.array([[1, 2], [3, 4]]))
+
+def test_loop_block_from_rows():
+    star = empty_star()
+    star.with_loop_block("rows", [[1, 2.5], [3, 4.5]])
+    loop = star["rows"].trust_loop()
+    assert loop.columns == ["column_0", "column_1"]
+    assert loop.to_pandas().to_dict("list") == {"column_0": [1, 3], "column_1": [2.5, 4.5]}
+    with pytest.raises(TypeError):
+        star.with_loop_block("scalar", 1)
 
 def test_loop_block_construction():
     star = empty_star()
@@ -348,6 +370,41 @@ def test_as_star_kwargs():
         as_star()
     assert isinstance(as_star(star), type(star))
 
+def test_as_star_duplicate():
+    data = np.array([[1, 2], [3, 4]])
+    with pytest.raises(ValueError):
+        as_star(
+            [
+                LoopDataBlock.from_numpy("name", data, columns=["A", "B"]),
+                LoopDataBlock.from_numpy("name", data, columns=["A", "B"]),
+            ]
+        )
+    with pytest.raises(TypeError):
+        as_star([1, 2, 3])
+
+def test_as_star_sequence_of_blocks():
+    star = read_star_text("data_a\n\n_x 1\n\ndata_b\n\nloop_\n_y\n1\n2\n")
+    blocks = list(star.values())
+    for seq in [blocks, tuple(blocks)]:
+        out = as_star(seq)
+        assert list(out.keys()) == ["a", "b"]
+        assert all(o is b for o, b in zip(out.values(), blocks))
+        assert out.to_string() == star.to_string()
+
+    # non-block items are named by their index
+    mixed = as_star([blocks[0], pd.DataFrame({"z": [3]})])
+    assert list(mixed.keys()) == ["a", "1"]
+    assert [b.name for b in mixed.values()] == ["a", "1"]
+    assert len(as_star([])) == 0
+
+def test_as_star_sequence_name_collision():
+    block = LoopDataBlock.from_numpy("1", np.array([[1, 2]]), columns=["A", "B"])
+    # the block named "1" collides with the index-based name of the DataFrame
+    with pytest.raises(ValueError):
+        as_star([block, pd.DataFrame({"z": [3]})])
+    with pytest.raises(ValueError):
+        as_star([block, block])
+
 def test_clone():
     star = as_star(
         block_1={"a": 1, "b": "text"},
@@ -476,6 +533,9 @@ def test_to_string():
     assert star["single"].to_string(block_title=True).startswith("data_single\n")
     assert star["loop"].to_string(block_title=False).startswith("loop_\n")
     assert star["loop"].to_string(block_title=True).startswith("data_loop\n")
+    assert star["loop"].to_string(column_numbering=False).startswith(
+        "data_loop\n\nloop_\n_col1\n_col2\n"
+    )
 
 def test_isinstance_check():
     assert _is_instance(pd.DataFrame({"a": [1]}), "pandas", "DataFrame")

@@ -546,6 +546,8 @@ class LoopDataBlock(DataBlock):
         separator: str = "\t",
     ) -> "LoopDataBlock":
         # TODO: check quoting
+        if not (hasattr(data, "__iter__") and hasattr(data, "__len__")):
+            raise TypeError(f"Type {type(data)} cannot be converted to a data block.")
         buf = StringIO()
         if isinstance(data, Mapping):
             columns = list(data.keys())
@@ -563,6 +565,7 @@ class LoopDataBlock(DataBlock):
                     )
             it = zip(*data.values())
         else:
+            # list of rows
             columns = [f"column_{i}" for i in range(len(data[0]))]
             it = data
         nrows = 0

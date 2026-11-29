@@ -70,6 +70,7 @@ def as_star(obj=None, /, **kwargs) -> "StarDict":
     - dict of scalars: creates a `StarDict` containing a single data block
     - a block-like object: creates a `StarDict` with a single loop block
     - dict of block-like data: most complete construction of `StarDict`
+    - sequence of blocks: creates a `StarDict` with each block
     - sequence of block-like data: creates a `StarDict` with numbered block names
 
     Each data block can also be provided as keyword arguments. If both a positional
@@ -108,7 +109,11 @@ def as_star(obj=None, /, **kwargs) -> "StarDict":
             for key, value in obj.items():
                 _set_single_or_loop(out, key, value)
     elif isinstance(obj, (list, tuple)):
-        return as_star({str(idx): df for idx, df in enumerate(obj)})
+        for idx, block in enumerate(obj):
+            if isinstance(block, DataBlock):
+                _set_single_or_loop(out, block.name, block, check_duplicate=True)
+            else:
+                _set_single_or_loop(out, str(idx), block, check_duplicate=True)
     else:
         out.with_loop_block("", obj)
     return out
@@ -321,7 +326,14 @@ class StarDict(MutableMapping[str, "DataBlock"]):
         return "".join(strings)
 
 
-def _set_single_or_loop(star: "StarDict", key: str, value: Any) -> None:
+def _set_single_or_loop(
+    star: "StarDict",
+    key: str,
+    value: Any,
+    check_duplicate: bool = False,
+) -> None:
+    if check_duplicate and key in star:
+        raise ValueError(f"Duplicate key {key!r} found in StarDict.")
     if isinstance(value, DataBlock):
         if value.name != key:
             # store under the given key without renaming the caller's block
